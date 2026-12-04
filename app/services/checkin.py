@@ -15,6 +15,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from fastapi import HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
@@ -48,7 +49,6 @@ MESSAGES = {
     "revoked": "该票已作废",
     "not_confirmed": "报名尚未确认，不能签到",
     "outside_window": "不在签到时间内",
-    "event_not_found": "活动不存在",
     "rate_limited": "操作过于频繁，请稍后再试",
 }
 
@@ -64,15 +64,20 @@ def _audit(
     event_id: uuid.UUID | None,
     result_code: str,
     detail: dict | None = None,
+    client_scan_at: datetime | None = None,
 ) -> None:
-    assert viewer.user_id is not None and viewer.org_id is not None
+    if viewer.user_id is None or viewer.org_id is None:
+        raise RuntimeError("audit requires an authenticated staff viewer")
+    payload = dict(detail or {})
+    if client_scan_at is not None:
+        payload["client_scan_at"] = client_scan_at.isoformat()
     record_checkin_audit(
         actor_id=viewer.user_id,
         org_id=viewer.org_id,
         site_id=viewer.site_id,
         event_id=event_id,
         result_code=result_code,
-        detail=detail,
+        detail=payload,
     )
 
 
@@ -80,9 +85,10 @@ def _fail(
     viewer: Viewer,
     event_id: uuid.UUID | None,
     code: str,
+    client_scan_at: datetime | None = None,
     **extra: object,
 ) -> Outcome:
-    _audit(viewer, event_id, code, {"result": code})
+    _audit(viewer, event_id, code, {"result": code}, client_scan_at=client_scan_at)
     body = {"result": code, "message": MESSAGES[code]}
     body.update({k: v for k, v in extra.items() if v is not None})
     return Outcome(200, body)
@@ -95,11 +101,18 @@ def perform_checkin(
     now: datetime,
     limiter: RateLimiter,
 ) -> Outcome:
-    assert viewer.user_id is not None
+    if viewer.user_id is None or viewer.org_id is None:
+        raise RuntimeError("check-in requires an authenticated staff viewer")
 
     # Rate limit first: it protects every downstream query.
     if not limiter.allow(str(viewer.user_id), now.timestamp()):
-        _audit(viewer, request.event_id, "rate_limited", {"result": "rate_limited"})
+        _audit(
+            viewer,
+            request.event_id,
+            "rate_limited",
+            {"result": "rate_limited"},
+            client_scan_at=request.client_scan_at,
+        )
         return Outcome(
             429,
             {"result": "rate_limited", "message": MESSAGES["rate_limited"]},
@@ -111,11 +124,17 @@ def perform_checkin(
             request.qr_payload, settings.ticket_hmac_secret
         )
     except BadSignatureError:
-        return _fail(viewer, request.event_id, "bad_signature")
+        return _fail(
+            viewer, request.event_id, "bad_signature",
+            client_scan_at=request.client_scan_at,
+        )
 
     # 2. QR expiry (signed expiry; the row keeps the same value for auditing).
     if now >= claims.expires_at:
-        return _fail(viewer, request.event_id, "expired_code")
+        return _fail(
+            viewer, request.event_id, "expired_code",
+            client_scan_at=request.client_scan_at,
+        )
 
     signup = db.execute(
         select(EventSignup).where(
@@ -125,7 +144,17 @@ def perform_checkin(
         )
     ).scalar_one_or_none()
     if signup is None:
-        return _fail(viewer, request.event_id, "bad_signature")
+        return _fail(
+            viewer, request.event_id, "bad_signature",
+            client_scan_at=request.client_scan_at,
+        )
+    # The ticket row may expire earlier than the signed payload (the member
+    # refreshes the QR by extending qr_expires_at). Honour the earlier one.
+    if now >= signup.qr_expires_at:
+        return _fail(
+            viewer, request.event_id, "expired_code",
+            client_scan_at=request.client_scan_at,
+        )
 
     # The target event must be visible to this staff member's site.
     event = db.execute(
@@ -141,22 +170,27 @@ def perform_checkin(
             request.event_id,
             "event_not_found",
             {"result": "event_not_found"},
+            client_scan_at=request.client_scan_at,
         )
-        return Outcome(
-            404,
-            {
-                "result": "event_not_found",
-                "message": MESSAGES["event_not_found"],
-            },
+        # A 404 is a transport-level error, not one of the eight result codes.
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error_code": "EVENT_NOT_FOUND", "message": "活动不存在"},
         )
 
     ticket_event = db.execute(
-        select(Event).where(Event.id == signup.event_id)
+        select(Event).where(
+            Event.id == signup.event_id,
+            Event.deleted_at.is_(None),
+        )
     ).scalar_one_or_none()
     if ticket_event is None or ticket_event.site_id != viewer.site_id:
         # A ticket from another site is treated as invalid, never "wrong event"
         # (which would leak the other site's event title).
-        return _fail(viewer, event.id, "bad_signature")
+        return _fail(
+            viewer, event.id, "bad_signature",
+            client_scan_at=request.client_scan_at,
+        )
 
     # 3. Ticket belongs to the scanned event.
     if signup.event_id != event.id:
@@ -164,22 +198,32 @@ def perform_checkin(
             viewer,
             event.id,
             "wrong_event",
+            client_scan_at=request.client_scan_at,
             correct_event_title=ticket_event.title,
         )
 
     # 4. Revoked.
     if signup.ticket_revoked_at is not None:
-        return _fail(viewer, event.id, "revoked")
+        return _fail(
+            viewer, event.id, "revoked",
+            client_scan_at=request.client_scan_at,
+        )
 
     # 5. Signup must be confirmed.
     if signup.status != "confirmed":
-        return _fail(viewer, event.id, "not_confirmed")
+        return _fail(
+            viewer, event.id, "not_confirmed",
+            client_scan_at=request.client_scan_at,
+        )
 
     # 6. Time window: [start - open, end + close].
     window_open = event.start_at - timedelta(minutes=settings.checkin_open_minutes)
     window_close = event.end_at + timedelta(minutes=settings.checkin_close_minutes)
     if not (window_open <= now <= window_close):
-        return _fail(viewer, event.id, "outside_window")
+        return _fail(
+            viewer, event.id, "outside_window",
+            client_scan_at=request.client_scan_at,
+        )
 
     # 7/8. Idempotent insert: the partial unique index decides the winner.
     stmt = (
@@ -219,6 +263,7 @@ def perform_checkin(
             viewer,
             event.id,
             "already_checked_in",
+            client_scan_at=request.client_scan_at,
             first_checkin_at=first_checkin_at,
             operator_name=operator_name,
         )
@@ -255,7 +300,13 @@ def perform_checkin(
     )
     db.commit()
 
-    _audit(viewer, event.id, "ok", {"result": "ok", "signup_id": str(signup.id)})
+    _audit(
+        viewer,
+        event.id,
+        "ok",
+        {"result": "ok", "signup_id": str(signup.id)},
+        client_scan_at=request.client_scan_at,
+    )
 
     return Outcome(
         200,

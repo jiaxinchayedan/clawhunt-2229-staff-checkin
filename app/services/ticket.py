@@ -15,6 +15,9 @@ from datetime import datetime, timezone
 from hashlib import sha256
 
 VERSION = "v1"
+# 2100-01-01T00:00:00Z. Anything beyond this is a malformed ticket, not a
+# valid far-future pass; it also keeps datetime.fromtimestamp in range.
+MAX_EPOCH = 4102444800
 
 
 class BadSignatureError(Exception):
@@ -48,10 +51,20 @@ def verify_ticket_payload(payload: str, secret: str) -> TicketClaims:
         epoch = int(raw_epoch)
     except ValueError as exc:
         raise BadSignatureError("malformed expiry") from exc
+    # A signed but absurd expiry must be a bad ticket, never a 500.
+    if epoch < 0 or epoch > MAX_EPOCH:
+        raise BadSignatureError("expiry out of range")
     expected = _sign(secret, ticket_no, epoch)
-    if not hmac.compare_digest(expected, signature):
+    try:
+        matched = hmac.compare_digest(
+            expected.encode("ascii"), signature.encode("utf-8")
+        )
+    except UnicodeEncodeError as exc:  # non-ASCII signature segment
+        raise BadSignatureError("malformed signature") from exc
+    if not matched:
         raise BadSignatureError("signature mismatch")
-    return TicketClaims(
-        ticket_no=ticket_no,
-        expires_at=datetime.fromtimestamp(epoch, tz=timezone.utc),
-    )
+    try:
+        expires_at = datetime.fromtimestamp(epoch, tz=timezone.utc)
+    except (OSError, OverflowError, ValueError) as exc:
+        raise BadSignatureError("malformed expiry") from exc
+    return TicketClaims(ticket_no=ticket_no, expires_at=expires_at)

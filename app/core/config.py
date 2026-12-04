@@ -39,6 +39,14 @@ def load_settings() -> Settings:
         raise RuntimeError(
             "TICKET_HMAC_SECRET is required; set it in the environment, never in code"
         )
+    rate_limit_backend = os.getenv("RATE_LIMIT_BACKEND", "memory")
+    if rate_limit_backend == "redis":
+        try:
+            import redis  # noqa: F401 - fail fast when the backend is selected
+        except ImportError as exc:
+            raise RuntimeError(
+                "RATE_LIMIT_BACKEND=redis requires the 'redis' package"
+            ) from exc
     return Settings(
         database_url=os.getenv(
             "DATABASE_URL",
@@ -50,7 +58,7 @@ def load_settings() -> Settings:
         checkin_close_minutes=_int_env("CHECKIN_CLOSE_MINUTES", 60),
         ticket_ttl_seconds=_int_env("TICKET_TTL_SECONDS", 300),
         rate_limit_per_second=_int_env("RATE_LIMIT_PER_SECOND", 5),
-        rate_limit_backend=os.getenv("RATE_LIMIT_BACKEND", "memory"),
+        rate_limit_backend=rate_limit_backend,
         redis_url=os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0"),
     )
 

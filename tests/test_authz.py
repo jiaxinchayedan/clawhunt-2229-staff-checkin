@@ -20,7 +20,7 @@ def test_anonymous_is_401(client, seed):
     response = client.post(
         PATH, json=body(seed.event_id, ticket_for(seed.ticket_no))
     )
-    assert response.status_code in (401, 403)
+    assert response.status_code == 401
 
 
 def test_site_admin_is_allowed(client, seed):
@@ -36,4 +36,4 @@ def test_other_site_event_is_404(client, seed):
         PATH, json=body(seed.event_id, ticket_for(seed.ticket_no)), headers=SITE_B_HEADERS
     )
     assert response.status_code == 404
-    assert response.json()["result"] == "event_not_found"
+    assert response.json()["detail"]["error_code"] == "EVENT_NOT_FOUND"
