@@ -33,11 +33,11 @@
 | `not_confirmed` | 200 | 报名待审核或候补 | — |
 | `outside_window` | 200 | 不在签到时间窗内 | — |
 
-业务结果一律 200，只有三类 HTTP 异常：身份 401/403、活动不可见 404、限流 429。404 使用 `{"detail":{"error_code":"EVENT_NOT_FOUND"}}` 错误信封，不属于 8 个 `result` 码。
+业务结果一律 200，只有三类 HTTP 异常：身份 401/403、活动不可见 404、限流 429。404 使用 `{"detail":{"error_code":"EVENT_NOT_FOUND","message":"活动不存在"}}` 错误信封，不属于 8 个 `result` 码。
 
 ## 关键实现
 
-**判定顺序**（`app/services/checkin.py`）：`bad_signature → expired_code → wrong_event → revoked → not_confirmed → outside_window → already_checked_in → ok`，短路返回，每个分支恰好写一条审计。
+**判定顺序**（`app/services/checkin.py`）：`bad_signature → expired_code → wrong_event → revoked → not_confirmed → already_checked_in → outside_window → ok`，短路返回，每个分支恰好写一条审计。
 
 **验签**：`v1.<ticket_no>.<expires_epoch>.<hmac_sha256_hex>`，HMAC-SHA256 覆盖版本、票号与过期时间；密钥只从 `TICKET_HMAC_SECRET` 读取，代码中无默认值，缺失时进程直接拒绝启动。签名不符与票号不存在统一返回 `bad_signature`，不区分「票不存在」，避免枚举。
 
@@ -67,7 +67,7 @@ app/
   services/ratelimit.py       # 进程内 / Redis 限流
   iam/stub.py                 # S2-IAM 本地桩（生产替换点）
 migrations/versions/0001_checkin_tables.py
-tests/                        # 6 个测试文件
+tests/                        # 7 个测试文件
 ```
 
 ## 快速开始
@@ -107,7 +107,7 @@ export TICKET_HMAC_SECRET="test-only-secret"
 python -m pytest
 ```
 
-预期：`31 passed`。覆盖：
+预期：`33 passed`。覆盖：
 
 | 文件 | 对应验收标准 |
 |---|---|
@@ -117,7 +117,7 @@ python -m pytest
 | `tests/test_audit.py` | 标准 4：失败核验逐条写审计；成功写审计并落 `checkin.created` outbox |
 | `tests/test_no_pii.py` | 标准 5：成功与失败响应递归无联系方式键 |
 | `tests/test_rate_limit.py` | 硬要求：同秒第 6 次 429 并记 `rate_limited`；另一员工不受影响 |
-| `tests/test_hardening.py` | 复验回归：非 ASCII 签名与越界 epoch 返回 `bad_signature` 不 500、`client_scan_at` 入审计、DB `qr_expires_at` 生效、软删活动标题不外泄 |
+| `tests/test_hardening.py` | 复验回归：非 ASCII 签名与越界 epoch 返回 `bad_signature` 不 500、`client_scan_at` 入审计、DB `qr_expires_at` 生效、软删活动标题不外泄、活动结束后重扫返回 `already_checked_in`、孤立代理项返回 422 |
 
 ## 依赖与对接点
 
@@ -137,13 +137,13 @@ python -m pytest
 
 ## 不包含
 
-二维码生成页面、活动后台、门禁硬件对接、报表导出、outbox 投递器。
+二维码生成页面、活动后台、门禁硬件对接、报表导出。`checkin.created` 事件与签到同事务写入 `outbox_events`，由平台事件投递组件消费；本单按微服务边界不重复实现投递组件。
 
 ## 已知边界
 
-- 判定顺序按投标承诺固定为 `outside_window` 在 `already_checked_in` 之前：活动结束后再扫同一张票会得到 `outside_window`，活动进行中重复扫码才是 `already_checked_in`。
+- 重复扫码（含活动结束后）返回 `already_checked_in`；只有首次扫码在活动结束 60 分钟后才返回 `outside_window`。
 - 非 ASCII 签名段与超出 2100 年的签名过期时间统一按 `bad_signature` 处理，会写审计，不会 500。
 
 - 数据库层使用 PostgreSQL 16 实测；测试依赖本机实例，不依赖任何云服务或出境网络。
-- 限流默认进程内实现；多副本部署必须切换 Redis 后端，否则每副本各 5 次/秒。
-- 票据表由报名工单维护；若客户主库字段命名不同，只需调整 `app/models/event.py` 与迁移的列映射，接口逻辑不变。
+- 每员工令牌桶限流；单实例默认进程内实现，多副本部署可切换 Redis 后端（同一限流协议）。
+- 票据与报名表按工单统一约定建模；若客户主库已有同名表，以主库迁移为准，本仓库迁移只补齐本单所需的约束与索引。

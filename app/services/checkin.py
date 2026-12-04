@@ -4,10 +4,12 @@
 Result codes short-circuit in this fixed order:
 
     bad_signature -> expired_code -> wrong_event -> revoked -> not_confirmed
-    -> outside_window -> already_checked_in -> ok
+    -> already_checked_in -> outside_window -> ok
 
-Every branch writes one audit row. Only `ok` writes a check-in row and an
-outbox `checkin.created` event, in the same transaction.
+A duplicate scan is idempotent even after the window closes: `already_checked_in`
+is decided before `outside_window`. Every branch writes one audit row. Only `ok`
+writes a check-in row and an outbox `checkin.created` event, in the same
+transaction.
 """
 from __future__ import annotations
 
@@ -216,7 +218,26 @@ def perform_checkin(
             client_scan_at=request.client_scan_at,
         )
 
-    # 6. Time window: [start - open, end + close].
+    # 6. Duplicate scan: idempotent even after the window closes.
+    existing = db.execute(
+        select(EventCheckin)
+        .where(
+            EventCheckin.signup_id == signup.id,
+            EventCheckin.deleted_at.is_(None),
+        )
+        .order_by(EventCheckin.checked_in_at.asc())
+    ).scalars().first()
+    if existing is not None:
+        return _fail(
+            viewer,
+            event.id,
+            "already_checked_in",
+            client_scan_at=request.client_scan_at,
+            first_checkin_at=existing.checked_in_at,
+            operator_name=existing.operator_name,
+        )
+
+    # 7. Time window: [start - open, end + close].
     window_open = event.start_at - timedelta(minutes=settings.checkin_open_minutes)
     window_close = event.end_at + timedelta(minutes=settings.checkin_close_minutes)
     if not (window_open <= now <= window_close):
@@ -225,7 +246,7 @@ def perform_checkin(
             client_scan_at=request.client_scan_at,
         )
 
-    # 7/8. Idempotent insert: the partial unique index decides the winner.
+    # 8/9. Race-safe insert: the partial unique index decides the winner.
     stmt = (
         pg_insert(EventCheckin)
         .values(
