@@ -7,7 +7,7 @@ from datetime import timedelta
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
-from app.models.event import AuditLog, Event, EventCheckin
+from app.models.event import AuditLog, Event, EventCheckin, OutboxEvent
 from tests.conftest import NOW, PATH, STAFF_HEADERS, body, ticket_for
 
 
@@ -61,3 +61,16 @@ def test_success_also_writes_audit(client, engine, seed):
         row = session.execute(select(AuditLog)).scalars().one()
     assert row.result_code == "ok"
     assert row.action == "staff.checkin.verify"
+
+
+def test_success_emits_checkin_created_outbox(client, engine, seed):
+    response = client.post(
+        PATH, json=body(seed.event_id, ticket_for(seed.ticket_no)), headers=STAFF_HEADERS
+    )
+    assert response.status_code == 200
+    with Session(engine) as session:
+        row = session.execute(select(OutboxEvent)).scalars().one()
+    assert row.event_type == "checkin.created"
+    assert row.payload["signup_id"] == str(seed.signup_id)
+    assert row.payload["method"] == "qr"
+    assert row.published_at is None

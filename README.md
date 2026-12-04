@@ -107,14 +107,14 @@ export TICKET_HMAC_SECRET="test-only-secret"
 python -m pytest
 ```
 
-预期：`25 passed`。覆盖：
+预期：`26 passed`。覆盖：
 
 | 文件 | 对应验收标准 |
 |---|---|
 | `tests/test_result_codes.py` | 标准 1：8 种结果码各有用例，且集合断言与 `RESULT_CODES` 完全一致 |
 | `tests/test_concurrency.py` | 标准 2：两线程 Barrier 同时提交同一张票，断言仅 1 条签到、结果为 `{ok, already_checked_in}` |
 | `tests/test_authz.py` | 标准 3：会员 403、匿名 401、site_admin 200、他站活动 404 |
-| `tests/test_audit.py` | 标准 4：失败核验逐条写审计；成功也写审计 |
+| `tests/test_audit.py` | 标准 4：失败核验逐条写审计；成功写审计并落 `checkin.created` outbox |
 | `tests/test_no_pii.py` | 标准 5：成功与失败响应递归无联系方式键 |
 | `tests/test_rate_limit.py` | 硬要求：同秒第 6 次 429 并记 `rate_limited`；另一员工不受影响 |
 
